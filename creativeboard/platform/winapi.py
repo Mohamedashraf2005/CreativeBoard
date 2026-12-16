@@ -6,6 +6,7 @@ failure, so the rest of the app never has to care.
 from __future__ import annotations
 
 import sys
+from typing import Iterable
 
 from PySide6.QtCore import QAbstractNativeEventFilter, Qt
 
@@ -17,6 +18,9 @@ WS_EX_TOOLWINDOW = 0x00000080
 WS_EX_LAYERED = 0x00080000
 WS_EX_NOACTIVATE = 0x08000000
 WM_HOTKEY = 0x0312
+WM_MOUSEWHEEL = 0x020A
+WM_MOUSEHWHEEL = 0x020C
+GA_ROOT = 2
 
 MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, MOD_NOREPEAT = 0x1, 0x2, 0x4, 0x8, 0x4000
 
@@ -34,6 +38,14 @@ if IS_WINDOWS:
         _user32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
         _user32.GetForegroundWindow.restype = wintypes.HWND
         _user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        _user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        _user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        _user32.WindowFromPoint.restype = wintypes.HWND
+        _user32.WindowFromPoint.argtypes = [wintypes.POINT]
+        _user32.GetAncestor.restype = wintypes.HWND
+        _user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+        _user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM,
+                                         wintypes.LPARAM]
     except Exception:  # pragma: no cover
         _user32 = None
 
@@ -88,6 +100,72 @@ def set_foreground(hwnd: int) -> None:
             _user32.SetForegroundWindow(hwnd)
         except Exception:  # pragma: no cover
             pass
+
+
+def get_window_title(hwnd: int) -> str:
+    """Caption of *hwnd*; for browsers and editors this carries the tab / document name."""
+    if _user32 is None or not hwnd:
+        return ""
+    try:
+        import ctypes
+        length = int(_user32.GetWindowTextLengthW(hwnd))
+        buf = ctypes.create_unicode_buffer(max(1, length + 1))
+        _user32.GetWindowTextW(hwnd, buf, len(buf))
+        return buf.value
+    except Exception:  # pragma: no cover
+        return ""
+
+
+def foreground_identity() -> tuple[int, str] | None:
+    """(handle, title) of the window in front, or None when it cannot be read."""
+    hwnd = get_foreground()
+    if not hwnd:
+        return None
+    return hwnd, get_window_title(hwnd)
+
+
+def forward_wheel(dx: int, dy: int, x: int, y: int, skip: Iterable[int] = ()) -> bool:
+    """Deliver a wheel turn to the window under the screen point (x, y).
+
+    The overlay sits on top of everything, so a wheel event that reaches it would
+    otherwise die there.  CreativeBoard's own windows (*skip*) are made
+    transparent for the lookup, the window underneath is found, and the wheel
+    message is posted to it.  Returns True when a message was sent.
+    """
+    if _user32 is None or not (dx or dy):
+        return False
+    own = [int(h) for h in skip if h]
+    restored: list[tuple[int, int]] = []
+    try:
+        from ctypes import wintypes
+        for hwnd in own:
+            style = int(_user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE))
+            if not style & WS_EX_TRANSPARENT:
+                _user32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | WS_EX_TRANSPARENT)
+                restored.append((hwnd, style))
+        target = int(_user32.WindowFromPoint(wintypes.POINT(int(x), int(y))) or 0)
+        if not target:
+            return False
+        target = int(_user32.GetAncestor(target, GA_ROOT) or target)
+        if target in own:
+            return False
+        lparam = ((int(y) & 0xFFFF) << 16) | (int(x) & 0xFFFF)
+        sent = False
+        if dy:
+            sent = bool(_user32.PostMessageW(target, WM_MOUSEWHEEL,
+                                             (int(dy) & 0xFFFF) << 16, lparam))
+        if dx:
+            sent = bool(_user32.PostMessageW(target, WM_MOUSEHWHEEL,
+                                             (int(dx) & 0xFFFF) << 16, lparam)) or sent
+        return sent
+    except Exception:  # pragma: no cover
+        return False
+    finally:
+        for hwnd, style in restored:
+            try:
+                _user32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style)
+            except Exception:
+                pass
 
 
 def set_app_user_model_id(app_id: str = "CreativeBoard.App") -> None:

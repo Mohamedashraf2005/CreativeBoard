@@ -10,6 +10,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from creativeboard.app import DEFAULT_HOTKEYS, CreativeBoardApp
+from creativeboard.core.contexts import ContextKey
 from creativeboard.core.items import Shape, Stroke
 from creativeboard.core.render import render_image
 from creativeboard.state import AppSettings
@@ -286,6 +287,37 @@ def test_single_instance_framed_fragmented_message():
     finally:
         sock.disconnectFromServer()
         first.server.close()
+
+
+def test_foreground_switch_swaps_annotation_documents(app):
+    ov = app.overlay
+    ov.foreground_identity = lambda: (101, "Lecture 8.pdf - Microsoft Edge")
+    app._poll_context()
+    ov.set_interact(False)
+    drag(ov.window, [(200, 200), (300, 300)])
+    assert ov.doc.item_count() == 1
+    lecture_8 = ov.doc
+
+    ov.foreground_identity = lambda: (101, "Lecture 9.pdf - Microsoft Edge")
+    app._poll_context()
+    assert ov.doc is not lecture_8 and ov.doc.item_count() == 0
+    assert not app.toolbar.undo_btn.isEnabled()      # history follows the new tab
+
+    ov.foreground_identity = lambda: (101, "Lecture 8.pdf - Microsoft Edge")
+    app._poll_context()
+    assert ov.doc is lecture_8 and ov.doc.item_count() == 1
+    assert app.toolbar.undo_btn.isEnabled()
+
+
+def test_context_poll_only_runs_in_overlay_mode(app):
+    ov = app.overlay
+    ov.foreground_identity = lambda: (202, "Deck.pptx - PowerPoint")
+    app.open_canvas()
+    app._poll_context()
+    assert ov.context == ContextKey()
+    app.close_canvas_to_overlay()
+    app._poll_context()
+    assert ov.context == ContextKey(202, "Deck.pptx - PowerPoint")
 
 
 def test_cli_version():

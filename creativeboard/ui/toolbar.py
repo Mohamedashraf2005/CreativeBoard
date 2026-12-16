@@ -136,6 +136,7 @@ class FloatingToolbar(QWidget):
     saveRequested = Signal()
     canvasRequested = Signal()
     annotationsVisibleToggled = Signal(bool)
+    doubleClickExitToggled = Signal(bool)   # double-click the screen to leave drawing mode
     quitRequested = Signal()
     modeChanged = Signal(str)
 
@@ -157,6 +158,8 @@ class FloatingToolbar(QWidget):
         self._drag_moved = False
         self._interact = True
         self._hover = False
+        self._double_click_exit = (settings.get_bool("overlay/double_click_exit", False)
+                                   if settings is not None else False)
         self._popover = ColorPopover()
         self._popover.colorPicked.connect(self._on_color_picked)
         self.animations = True
@@ -356,6 +359,17 @@ class FloatingToolbar(QWidget):
         self.eye_btn.setChecked(not visible)
         self.eye_btn.set_icon("eye" if visible else "eye_off")
 
+    @property
+    def double_click_exit(self) -> bool:
+        return self._double_click_exit
+
+    def set_double_click_exit(self, on: bool) -> None:
+        self._double_click_exit = bool(on)
+
+    def toggle_double_click_exit(self) -> None:
+        self.set_double_click_exit(not self._double_click_exit)
+        self.doubleClickExitToggled.emit(self._double_click_exit)
+
     def set_history_state(self, can_undo: bool, can_redo: bool) -> None:
         self.undo_btn.setEnabled(can_undo)
         self.redo_btn.setEnabled(can_redo)
@@ -525,6 +539,10 @@ class FloatingToolbar(QWidget):
         m.addSeparator()
         m.addAction("Interaction mode" if not self._interact else "Drawing mode",
                     lambda: self.interactToggled.emit(not self._interact))
+        dbl = m.addAction("Double-click exits drawing mode")
+        dbl.setCheckable(True)
+        dbl.setChecked(self._double_click_exit)
+        dbl.triggered.connect(self.toggle_double_click_exit)
         m.addAction("Open Canvas", self.canvasRequested)
         m.addAction("Reset position", self.reset_position)
         m.addSeparator()

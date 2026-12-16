@@ -33,6 +33,8 @@ DEFAULT_HOTKEYS = {
     "toolbar": "Ctrl+Alt+T",         # cycle mini / expanded / dot
 }
 
+CONTEXT_POLL_MS = 250   # how often the foreground window / tab is checked
+
 
 def setup_logging() -> None:
     try:
@@ -67,6 +69,9 @@ class CreativeBoardApp(QObject):
         self.hotkeys = winapi.HotkeyManager()
         if hotkeys:
             self._register_hotkeys()
+        self._context_timer = QTimer(self)
+        self._context_timer.setInterval(CONTEXT_POLL_MS)
+        self._context_timer.timeout.connect(self._poll_context)
         self.tray: QSystemTrayIcon | None = None
         if tray and QSystemTrayIcon.isSystemTrayAvailable():
             self._build_tray()
@@ -84,11 +89,13 @@ class CreativeBoardApp(QObject):
         tb.saveRequested.connect(self.show_save_menu)
         tb.canvasRequested.connect(self.open_canvas)
         tb.annotationsVisibleToggled.connect(ov.set_annotations_visible)
+        tb.doubleClickExitToggled.connect(ov.set_double_click_exit)
+        tb.set_double_click_exit(ov.double_click_exit)
         tb.quitRequested.connect(self.quit)
         ov.interactChanged.connect(tb.set_interact_mode)
         ov.annotationsVisibleChanged.connect(tb.set_annotations_visible)
         ov.notify.connect(self.notify)
-        ov.doc.changed.connect(self._history)
+        ov.historyChanged.connect(self._history)
         self._history()
         tb.set_interact_mode(ov.interact)
 
@@ -113,8 +120,16 @@ class CreativeBoardApp(QObject):
         self.toolbar.show()
         self.overlay.start()
         self.toolbar.raise_()
+        self._context_timer.start()
+
+    def _poll_context(self) -> None:
+        """Follow the foreground window so each tab keeps its own annotations."""
+        if self.mode != "overlay" or self._quitting:
+            return
+        self.overlay.track_foreground()
 
     def open_canvas(self) -> None:
+        self._context_timer.stop()
         if self.canvas is None:
             self.canvas = CanvasWindow(self.tools, self.settings)
             self.canvas.setWindowIcon(self.icon)
@@ -159,6 +174,7 @@ class CreativeBoardApp(QObject):
             if not self.canvas.maybe_save():
                 return
         self._quitting = True
+        self._context_timer.stop()
         try:
             self.overlay.autosave()
             self.toolbar.save_state()

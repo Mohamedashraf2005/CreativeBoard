@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+from typing import Callable
 
 from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (QColor, QCursor, QFont, QFontMetricsF, QImage, QKeyEvent, QPainter,
@@ -100,6 +101,7 @@ class DrawSurface(QWidget):
     cursor_moved = Signal(QPointF)
     escape_pressed = Signal()
     text_editing_changed = Signal(bool)
+    exit_drawing_requested = Signal()   # overlay: double-click should leave drawing mode
 
     def __init__(self, doc: Document, tools: ToolSettings, mode: str = "canvas", parent=None):
         super().__init__(parent)
@@ -113,6 +115,8 @@ class DrawSurface(QWidget):
         self.show_grid = False
         self.overlay_background: QColor | None = None   # whiteboard / blackboard in overlay mode
         self.capture_input = True                      # overlay: paint ~invisible pixels to catch the mouse
+        self.double_click_exits = False                # overlay: double-click leaves drawing mode
+        self.wheel_forwarder: Callable[[int, int, QPointF], bool] | None = None
 
         self._cache: QImage | None = None
         self._cache_dirty = True
@@ -205,6 +209,23 @@ class DrawSurface(QWidget):
         self.selection = [i for i in self.selection if self.doc.contains(i)]
         if len(self.selection) != before:
             self.selection_changed.emit()
+        self.update()
+
+    def set_document(self, doc: Document) -> None:
+        """Point the surface at *doc* (per-context swap); the document keeps its history."""
+        if doc is self.doc:
+            return
+        self.commit_text()
+        self.doc.changed.disconnect(self._on_doc_changed)
+        self.doc.layers_changed.disconnect(self._on_doc_changed)
+        self.doc = doc
+        doc.changed.connect(self._on_doc_changed)
+        doc.layers_changed.connect(self._on_doc_changed)
+        self.selection = []
+        self._live = []
+        self._hidden.clear()
+        self._cache_dirty = True
+        self.selection_changed.emit()
         self.update()
 
     def update_doc_rect(self, rect: QRectF) -> None:
@@ -439,8 +460,12 @@ class DrawSurface(QWidget):
             self._update_cursor()
 
     def mouseDoubleClickEvent(self, e):
-        if e.button() == LEFT:
-            self._tool.double_click(self._event(e))
+        if e.button() != LEFT:
+            return
+        if self.double_click_exits and self.tools.is_drawing_tool:
+            self.exit_drawing_requested.emit()
+            return
+        self._tool.double_click(self._event(e))
 
     def leaveEvent(self, e):
         if self._laser_pos is not None:
@@ -449,6 +474,9 @@ class DrawSurface(QWidget):
 
     def wheelEvent(self, e):
         if self.mode != "canvas":
+            # Overlay mode: the wheel belongs to the app underneath, never to us.
+            if not self.forward_wheel(e):
+                e.ignore()
             return
         dy = e.angleDelta().y()
         dx = e.angleDelta().x()
@@ -459,6 +487,19 @@ class DrawSurface(QWidget):
         else:
             self.pan_by(dx, dy)
         e.accept()
+
+    def forward_wheel(self, e) -> bool:
+        """Hand a wheel event to the window under the cursor.
+
+        Returns True when it was passed on.  Plain surfaces have no forwarder and
+        simply let the event go.
+        """
+        if self.wheel_forwarder is None:
+            return False
+        dx, dy = e.angleDelta().x(), e.angleDelta().y()
+        if not dx and not dy:
+            return False
+        return bool(self.wheel_forwarder(dx, dy, QPointF(e.globalPosition())))
 
     def event(self, e):
         if e.type() == QEvent.Type.NativeGesture and self.mode == "canvas":

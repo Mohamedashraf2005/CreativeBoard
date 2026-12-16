@@ -10,6 +10,7 @@ from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter, QPen, QPixm
 from PySide6.QtWidgets import QApplication
 
 from ..core import io as cbio
+from ..core.contexts import ContextKey, ContextStore
 from ..core.document import Document
 from ..core.render import paint_layers, setup_quality
 from ..platform import winapi
@@ -55,6 +56,12 @@ class OverlayWindow(DrawSurface):
         self.capture_input = not on
         winapi.set_click_through(self, on)
         self.update()
+
+    def forward_wheel(self, e) -> bool:
+        # While a region is being selected the wheel must not scroll the app below.
+        if self.selecting_region:
+            return False
+        return super().forward_wheel(e)
 
     # -- region selection (for region screenshots) ---------------------- #
     @property
@@ -143,6 +150,7 @@ class OverlayController(QObject):
 
     interactChanged = Signal(bool)
     annotationsVisibleChanged = Signal(bool)
+    historyChanged = Signal()          # undo / redo availability of the active document
     notify = Signal(str)
     screenshotSaved = Signal(str)
     regionCaptured = Signal(object)   # carries QPixmap; emitted after a region capture
@@ -160,6 +168,8 @@ class OverlayController(QObject):
         self.window.cover(self.screen)
         self.window.escape_pressed.connect(lambda: self.set_interact(True))
         self.window.message.connect(self.notify)
+        self.window.exit_drawing_requested.connect(self._leave_drawing_mode)
+        self.window.wheel_forwarder = self._forward_wheel
         self.interact = True
         self.annotations_visible = True
         self.background_name = "none"
@@ -167,6 +177,14 @@ class OverlayController(QObject):
         self.capture_delay_ms = 180
         self._prev_foreground = 0
         self._shot_busy = False
+        self.contexts = ContextStore(self._new_context_document)
+        self.context = ContextKey()
+        self.contexts.put(self.context, self.doc)
+        self.foreground_identity: Callable[[], tuple[int, str] | None] = winapi.foreground_identity
+        self.double_click_exit = (bool(settings.get_bool("overlay/double_click_exit", False))
+                                  if settings is not None else False)
+        self.window.double_click_exits = self.double_click_exit
+        self._bind_document(self.doc)
         tools.tool_changed.connect(self._on_tool_changed)
 
     # ------------------------------------------------------------------ #
@@ -182,7 +200,7 @@ class OverlayController(QObject):
         if self.interact and self.annotations_visible and name != "select":
             pass  # the toolbar decides when to enter drawing mode (see App)
 
-    def set_interact(self, on: bool) -> None:
+    def set_interact(self, on: bool, restore_focus: bool = True) -> None:
         """Interaction mode = click-through (use your apps); Drawing mode = capture input."""
         if on == self.interact and self.window.isVisible():
             return
@@ -190,7 +208,8 @@ class OverlayController(QObject):
         self.interact = on
         if on:
             self.window.set_click_through(True)
-            winapi.set_foreground(self._prev_foreground)
+            if restore_focus:
+                winapi.set_foreground(self._prev_foreground)
             self._prev_foreground = 0
         else:
             if not self.annotations_visible:
@@ -243,6 +262,80 @@ class OverlayController(QObject):
     def _raise_toolbar(self) -> None:
         if self.toolbar is not None and self.toolbar.isVisible():
             self.toolbar.raise_()
+
+    # ------------------------------------------------------------------ #
+    # per-context annotations (one canvas per tab / document)
+    # ------------------------------------------------------------------ #
+    def _new_context_document(self) -> Document:
+        geo = self.screen.geometry()
+        return Document(geo.width(), geo.height(), background=None)
+
+    def _bind_document(self, doc: Document) -> None:
+        doc.changed.connect(self._on_document_changed)
+
+    def _on_document_changed(self) -> None:
+        self.historyChanged.emit()
+
+    def own_windows(self) -> set[int]:
+        """Handles of CreativeBoard's own windows; they never count as a context."""
+        out: set[int] = set()
+        for w in (self.window, self.toolbar):
+            if w is not None:
+                try:
+                    out.add(int(w.winId()))
+                except RuntimeError:
+                    pass
+        return out
+
+    def set_context(self, key: ContextKey, notify: bool = True) -> bool:
+        """Show *key*'s annotations, freezing the ones of the current context."""
+        if key == self.context:
+            return False
+        self.window.commit_text()
+        doc, created = self.contexts.document_for(key)
+        self.context = key
+        self._adopt_document(doc)
+        if not self.interact:
+            # The user moved to another tab, so that tab must be usable again.
+            self.set_interact(True, restore_focus=False)
+        if notify and not created and doc.item_count():
+            self.notify.emit(f"Restored annotations for “{key.label[:60]}”")
+        return True
+
+    def track_foreground(self) -> bool:
+        """Follow the foreground window / tab; True when the context changed."""
+        identity = self.foreground_identity()
+        if not identity:
+            return False
+        hwnd = int(identity[0] or 0)
+        if hwnd and hwnd in self.own_windows():
+            return False
+        return self.set_context(ContextKey.from_identity(identity))
+
+    def _adopt_document(self, doc: Document) -> None:
+        if doc is self.doc:
+            return
+        self.doc.changed.disconnect(self._on_document_changed)
+        self.doc = doc
+        self._bind_document(doc)
+        geo = self.screen.geometry()
+        doc.page_width, doc.page_height = geo.width(), geo.height()
+        self.window.set_document(doc)
+        self.historyChanged.emit()
+
+    def set_double_click_exit(self, on: bool) -> None:
+        """Double-clicking the screen leaves drawing mode for the OS cursor."""
+        self.double_click_exit = bool(on)
+        self.window.double_click_exits = self.double_click_exit
+        if self.settings is not None:
+            self.settings.set("overlay/double_click_exit", self.double_click_exit)
+            self.settings.sync()
+
+    def _leave_drawing_mode(self) -> None:
+        self.set_interact(True)
+
+    def _forward_wheel(self, dx: int, dy: int, pos: QPointF) -> bool:
+        return winapi.forward_wheel(dx, dy, int(pos.x()), int(pos.y()), self.own_windows())
 
     # ------------------------------------------------------------------ #
     # editing shortcuts used by toolbar / hotkeys
